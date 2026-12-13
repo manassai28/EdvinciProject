@@ -1,0 +1,29 @@
+# How TCP Congestion Control Works
+
+## 1. Purpose and Core Congestion Signals
+
+Transmission Control Protocol (TCP) congestion control prevents a sender from overwhelming intermediate network routers and links with more packets than the network can carry. Unlike TCP flow control—which uses the receiver's advertised window (`rwnd`) to protect a single slow receiver—congestion control maintains a sender-side congestion window (`cwnd`) to protect the shared network path. At any moment, the maximum amount of unacknowledged data a sender may have in flight is capped by `min(cwnd, rwnd)`.
+
+Because routers do not normally send explicit rate instructions to hosts, classic TCP infers network congestion indirectly from packet loss and timing signals. Two distinct loss signals govern how TCP reacts: a mild congestion signal triggered by receiving three duplicate acknowledgments (3 dup ACKs), and a severe congestion signal triggered by a Retransmission Timeout (RTO) expiring before an acknowledgment arrives.
+
+## 2. Slow Start Phase
+
+When a new TCP connection begins, the sender does not know the available bottleneck bandwidth, so it enters the Slow Start phase. The sender initializes `cwnd` to a small value—historically 1 Maximum Segment Size (MSS), and in modern implementations typically 10 MSS—and maintains a threshold variable called the slow start threshold (`ssthresh`), initially set to a very large value.
+
+Despite its name, Slow Start grows the sending rate exponentially. Every time the sender receives a valid acknowledgment (ACK) for new data, `cwnd` increases by 1 MSS. Because a full window of `N` segments produces `N` ACKs within one Round-Trip Time (RTT), `cwnd` roughly doubles every RTT during Slow Start. This rapid exponential probing continues until one of two events occurs: `cwnd` reaches or exceeds `ssthresh`, or packet loss is detected.
+
+## 3. Congestion Avoidance (AIMD)
+
+Once `cwnd` becomes greater than or equal to `ssthresh`, TCP transitions from Slow Start into Congestion Avoidance. Here, TCP switches from exponential growth to cautious linear growth so it does not overshoot available capacity and trigger sudden queue overflow. During Congestion Avoidance, `cwnd` increases by approximately 1 MSS per full RTT (roughly `MSS * (MSS / cwnd)` on each incoming ACK).
+
+This steady linear ramp combined with sharp multiplicative drops upon congestion is known as Additive Increase, Multiplicative Decrease (AIMD). AIMD is essential not only for avoiding persistent router buffer bloat, but also for fairness: when multiple TCP flows share a bottleneck link, AIMD converges over time so that competing flows receive roughly equal shares of bandwidth.
+
+## 4. Reacting to Packet Loss: Timeout vs. 3 Duplicate ACKs
+
+TCP treats a Retransmission Timeout (RTO) as evidence of severe network congestion, because no packets are getting through to generate even out-of-order acknowledgments. When an RTO expires, TCP sets `ssthresh` to `max(cwnd / 2, 2 * MSS)`, resets `cwnd` all the way down to 1 MSS, and re-enters Slow Start to probe from scratch.
+
+In contrast, receiving three duplicate ACKs indicates that later segments are still reaching the receiver, meaning the network pipe is still delivering packets and only a single segment was likely dropped. Under TCP Tahoe (an older variant), both timeouts and 3 duplicate ACKs forced `cwnd` back to 1 MSS. TCP Reno improved upon Tahoe by introducing Fast Retransmit and Fast Recovery: upon receiving 3 duplicate ACKs, the sender immediately retransmits the missing segment without waiting for the RTO timer, sets `ssthresh = max(cwnd / 2, 2 * MSS)`, sets `cwnd = ssthresh` (cutting the window in half rather than collapsing to 1 MSS), and enters Congestion Avoidance once the loss is recovered.
+
+## 5. Edge Cases and Throughput Dynamics
+
+Because TCP Reno halves `cwnd` on mild loss and increments by 1 MSS per RTT during Congestion Avoidance, a single packet loss on a high-bandwidth, high-latency path (a "long fat network") can take thousands of RTTs to recover full throughput. Furthermore, if two packets are lost within the same window of data, TCP Reno may exit Fast Recovery prematurely or suffer an RTO fallback, causing an abrupt stall in throughput.
