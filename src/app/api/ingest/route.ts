@@ -2,14 +2,21 @@ import { NextResponse } from "next/server";
 import { Type } from "@google/genai";
 import {
   chunkImageWithGemini,
-  chunkPdfBuffer,
   chunkPlainText,
   chunkWebUrl,
+  enforceLimits,
   IngestValidationError,
+  normalizeWhitespace,
+  splitLongParagraph,
 } from "@/lib/chunker";
 import { GeminiApiError, generateStructuredJson } from "@/lib/gemini";
 import { formatChunksForPrompt } from "@/lib/grounding";
 import type { Chunk, SourceType, Topic } from "@/types/groundtutor";
+
+export const runtime = "nodejs";
+export const maxDuration = 60;
+
+const PDF_INGEST_MODEL = "gemini-3.5-flash-lite";
 
 const ALLOWED_IMAGE_TYPES = new Set([
   "image/png",
@@ -64,6 +71,201 @@ function buildFallbackTopics(chunks: Chunk[]): Topic[] {
   return topics;
 }
 
+function finalizeTopics(
+  rawTopics: Array<{ title: string; summary: string; chunkIds: string[] }>,
+  chunks: Chunk[]
+): Topic[] {
+  const validIds = new Set(chunks.map((c) => c.id));
+  const cleanedTopics: Topic[] = [];
+
+  for (const rawTopic of rawTopics) {
+    const filteredIds = Array.from(
+      new Set((rawTopic.chunkIds ?? []).filter((id) => validIds.has(id)))
+    );
+    if (filteredIds.length === 0) continue;
+
+    cleanedTopics.push({
+      id: `T${cleanedTopics.length + 1}`,
+      title: rawTopic.title?.trim() || `Topic ${cleanedTopics.length + 1}`,
+      summary:
+        rawTopic.summary?.trim() ||
+        chunks.find((c) => c.id === filteredIds[0])?.text.slice(0, 140) ||
+        "",
+      chunkIds: filteredIds,
+      masteryScore: null,
+      attempts: 0,
+      difficulty: "Medium",
+      reviewStage: 0,
+      nextReviewAt: null,
+    });
+
+    if (cleanedTopics.length >= 8) break;
+  }
+
+  const finalTopics =
+    cleanedTopics.length > 0 ? cleanedTopics : buildFallbackTopics(chunks);
+
+  // Ensure every chunk is reachable through at least one topic
+  const assigned = new Set(finalTopics.flatMap((t) => t.chunkIds));
+  chunks.forEach((chunk, index) => {
+    if (!assigned.has(chunk.id)) {
+      const target = finalTopics[index % finalTopics.length];
+      target.chunkIds.push(chunk.id);
+    }
+  });
+
+  return finalTopics;
+}
+
+async function ingestPdfWithGemini(
+  buffer: Buffer,
+  fileName: string,
+  customTitle: string
+) {
+  if (!buffer || buffer.length === 0) {
+    throw new IngestValidationError("The uploaded PDF file is empty.");
+  }
+
+  const header = buffer.subarray(0, 5).toString("ascii");
+  if (!header.startsWith("%PDF-")) {
+    throw new IngestValidationError(
+      "This file does not appear to be a valid PDF document."
+    );
+  }
+
+  const base64Data = buffer.toString("base64");
+
+  const extracted = await generateStructuredJson<{
+    title: string;
+    chunks: Array<{
+      id: string;
+      location: string;
+      text: string;
+    }>;
+    topics: Array<{
+      title: string;
+      summary: string;
+      chunkIds: string[];
+    }>;
+  }>({
+    model: PDF_INGEST_MODEL,
+    systemInstruction:
+      "You are a strict document transcription and study-topic organizer. Read ONLY the text, definitions, formulas, and labeled figures actually present in the attached PDF. NEVER add outside explanations or unstated facts. Extract clean, verbatim page-indexed paragraph chunks (`Page 1, ¶1`, `Page 1, ¶2`, `Page 2, ¶1`, etc.) in reading order, and group them into 4 to 8 study topics whose chunkIds exactly match the extracted chunk IDs.",
+    contents: [
+      {
+        role: "user",
+        parts: [
+          {
+            inlineData: {
+              mimeType: "application/pdf",
+              data: base64Data,
+            },
+          },
+          {
+            text: `Extract the readable content of this PDF into indexed paragraph chunks and organize them into 4 to 8 study topics (or fewer if the document has fewer than 4 chunks).
+
+Return JSON with:
+- "title": concise, accurate title strictly from the PDF
+- "chunks": array of { "id": "C1" | "C2" | ..., "location": "Page <num>, ¶<para>", "text": "<clean verbatim paragraph text>" }
+- "topics": array of { "title": "<3-7 words>", "summary": "<1-2 grounded sentences>", "chunkIds": ["C1", ...] }
+
+If the PDF is blank or completely unreadable, return an empty chunks array and empty topics array.`,
+          },
+        ],
+      },
+    ],
+    temperature: 0.2,
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING },
+        chunks: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              location: { type: Type.STRING },
+              text: { type: Type.STRING },
+            },
+            required: ["id", "location", "text"],
+          },
+        },
+        topics: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              summary: { type: Type.STRING },
+              chunkIds: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+            required: ["title", "summary", "chunkIds"],
+          },
+        },
+      },
+      required: ["title", "chunks", "topics"],
+    },
+  });
+
+  const rawChunks: Chunk[] = [];
+  const idRemap = new Map<string, string[]>();
+
+  for (const item of extracted.chunks ?? []) {
+    const cleanText = normalizeWhitespace(item.text || "").replace(/\n+/g, " ");
+    if (cleanText.length < 12) continue;
+
+    const cleanLocation =
+      item.location?.trim() || `Page 1, ¶${rawChunks.length + 1}`;
+    const originalId = item.id?.trim() || "";
+    const parts = splitLongParagraph(cleanText);
+    const mappedIds: string[] = [];
+
+    for (const part of parts) {
+      const nextId = `C${rawChunks.length + 1}`;
+      rawChunks.push({
+        id: nextId,
+        location: cleanLocation,
+        text: part,
+      });
+      mappedIds.push(nextId);
+    }
+
+    if (originalId && mappedIds.length > 0) {
+      idRemap.set(originalId, mappedIds);
+    }
+  }
+
+  const chunks = enforceLimits(rawChunks);
+  const totalTextLen = chunks.reduce((acc, c) => acc + c.text.length, 0);
+
+  if (chunks.length === 0 || totalTextLen < 40) {
+    throw new IngestValidationError(
+      "No readable text could be extracted from this PDF. Please upload a clearer or non-empty PDF."
+    );
+  }
+
+  const remappedTopics = (extracted.topics ?? []).map((t) => ({
+    title: t.title,
+    summary: t.summary,
+    chunkIds: (t.chunkIds ?? []).flatMap((id) => idRemap.get(id) ?? [id]),
+  }));
+
+  const topics = finalizeTopics(remappedTopics, chunks);
+  const fallbackTitle =
+    fileName.replace(/\.pdf$/i, "").trim() || "Uploaded PDF";
+
+  return {
+    title: customTitle || extracted.title?.trim() || fallbackTitle,
+    sourceType: "pdf" as const,
+    chunks,
+    topics,
+  };
+}
+
 export async function POST(request: Request) {
   try {
     const contentType = request.headers.get("content-type") || "";
@@ -80,7 +282,6 @@ export async function POST(request: Request) {
       const file = formData.get("file");
 
       if (rawSource === "pdf") {
-        sourceType = "pdf";
         if (!(file instanceof File)) {
           throw new IngestValidationError("Please choose a PDF file to upload.");
         }
@@ -95,9 +296,12 @@ export async function POST(request: Request) {
           );
         }
         const buffer = Buffer.from(await file.arrayBuffer());
-        const res = await chunkPdfBuffer(buffer, file.name);
-        extractedTitle = res.titleSuggestion;
-        chunks = res.chunks;
+        const pdfResult = await ingestPdfWithGemini(
+          buffer,
+          file.name,
+          customTitle
+        );
+        return NextResponse.json(pdfResult);
       } else if (rawSource === "image") {
         sourceType = "image";
         if (!(file instanceof File)) {
@@ -218,45 +422,7 @@ ${formatChunksForPrompt(chunks)}`,
       },
     });
 
-    const validIds = new Set(chunks.map((c) => c.id));
-    const cleanedTopics: Topic[] = [];
-
-    for (const rawTopic of organized.topics ?? []) {
-      const filteredIds = Array.from(
-        new Set((rawTopic.chunkIds ?? []).filter((id) => validIds.has(id)))
-      );
-      if (filteredIds.length === 0) continue;
-
-      cleanedTopics.push({
-        id: `T${cleanedTopics.length + 1}`,
-        title: rawTopic.title?.trim() || `Topic ${cleanedTopics.length + 1}`,
-        summary:
-          rawTopic.summary?.trim() ||
-          chunks.find((c) => c.id === filteredIds[0])?.text.slice(0, 140) ||
-          "",
-        chunkIds: filteredIds,
-        masteryScore: null,
-        attempts: 0,
-        difficulty: "Medium",
-        reviewStage: 0,
-        nextReviewAt: null,
-      });
-
-      if (cleanedTopics.length >= 8) break;
-    }
-
-    const finalTopics =
-      cleanedTopics.length > 0 ? cleanedTopics : buildFallbackTopics(chunks);
-
-    // Ensure every chunk is reachable through at least one topic if possible
-    const assigned = new Set(finalTopics.flatMap((t) => t.chunkIds));
-    chunks.forEach((chunk, index) => {
-      if (!assigned.has(chunk.id)) {
-        const target = finalTopics[index % finalTopics.length];
-        target.chunkIds.push(chunk.id);
-      }
-    });
-
+    const finalTopics = finalizeTopics(organized.topics ?? [], chunks);
     const finalTitle =
       customTitle || organized.title?.trim() || extractedTitle || "Study Material";
 

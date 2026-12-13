@@ -53,12 +53,14 @@ export async function generateStructuredJson<T>(params: {
   contents: ContentListUnion;
   temperature: number;
   responseSchema: Schema;
+  model?: string;
 }): Promise<T> {
   const ai = getClient();
+  const modelName = params.model || MODEL_NAME;
 
   try {
     const response = await ai.models.generateContent({
-      model: MODEL_NAME,
+      model: modelName,
       contents: params.contents,
       config: {
         systemInstruction: params.systemInstruction,
@@ -71,7 +73,7 @@ export async function generateStructuredJson<T>(params: {
     const text = response.text;
     if (!text || !text.trim()) {
       console.error("[GroundTutor] EMPTY_AI_RESPONSE:", {
-        model: MODEL_NAME,
+        model: modelName,
         candidates: response.candidates,
         promptFeedback: response.promptFeedback,
       });

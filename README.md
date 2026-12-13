@@ -10,7 +10,7 @@
   - Questions, grading, and Q&A strictly reference the indexed chunks extracted from the user's material.
   - **Strict Refusal Rule:** In *Ask Your Material*, questions not directly answered by the uploaded chunks return *"This isn't covered in your material."* (localized to the selected language) instead of answering from general knowledge.
 - **Multi-Source Ingestion (`POST /api/ingest`):**
-  - **PDF Upload:** Extracts text per page using `pdf-parse` (`Page X, ¶Y`).
+  - **PDF Upload:** Sends the PDF directly to Gemini (`gemini-3.5-flash-lite`) via `inlineData` to extract page-indexed chunks (`Page X, ¶Y`) and topics without native canvas/DOM dependencies.
   - **Paste Notes:** Parses headings and paragraphs (`Section X, ¶Y`).
   - **Web Page URL:** Fetches public pages safely and extracts clean content with `cheerio` (`Section X, ¶Y`).
   - **Handwritten / Scanned Image:** Uses Gemini Vision (`gemini-2.5-flash`) to transcribe visible notes verbatim (`Image 1, ¶Y`).
@@ -89,7 +89,7 @@ src/
 │   ├── TopicsSidebar.tsx               # Mastery badges, weak-topic prioritization & Demo: +1 Day
 │   └── UploadScreen.tsx                # 4-tab ingestion UI + Load Sample Study Material button
 ├── lib/
-│   ├── chunker.ts                      # PDF (pdf-parse), text, URL (cheerio), and Vision OCR chunkers
+│   ├── chunker.ts                      # Plain text, URL (cheerio), and Vision OCR chunkers
 │   ├── gemini.ts                       # Server-only @google/genai client & friendly error handling
 │   ├── grounding.ts                    # Citation verification & verbatim quote matching
 │   └── spacedRepetition.ts             # Mastery tiers, adaptive difficulty & 1d -> 3d -> 7d scheduler

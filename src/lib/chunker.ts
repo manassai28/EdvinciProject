@@ -1,5 +1,4 @@
 import * as cheerio from "cheerio";
-import { PDFParse } from "pdf-parse";
 import { Type } from "@google/genai";
 import { generateStructuredJson } from "@/lib/gemini";
 import type { Chunk } from "@/types/groundtutor";
@@ -17,7 +16,7 @@ export class IngestValidationError extends Error {
 const MAX_CHUNKS = 120;
 const MAX_TOTAL_CHARS = 80_000;
 
-function normalizeWhitespace(text: string): string {
+export function normalizeWhitespace(text: string): string {
   return text
     .replace(/\r\n/g, "\n")
     .replace(/\u00a0/g, " ")
@@ -26,7 +25,7 @@ function normalizeWhitespace(text: string): string {
     .trim();
 }
 
-function splitLongParagraph(paragraph: string, maxLen = 700): string[] {
+export function splitLongParagraph(paragraph: string, maxLen = 700): string[] {
   if (paragraph.length <= maxLen) return [paragraph];
   const sentences = paragraph.match(/[^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$/g);
   if (!sentences || sentences.length <= 1) {
@@ -81,7 +80,7 @@ function splitIntoCleanParagraphs(raw: string): string[] {
   return paragraphs;
 }
 
-function enforceLimits(chunks: Chunk[]): Chunk[] {
+export function enforceLimits(chunks: Chunk[]): Chunk[] {
   const limited: Chunk[] = [];
   let totalChars = 0;
 
@@ -189,65 +188,6 @@ export function chunkPlainText(rawText: string): {
     titleSuggestion: titleSuggestion || "Study Notes",
     chunks: limited,
   };
-}
-
-export async function chunkPdfBuffer(
-  buffer: Buffer,
-  fileName: string
-): Promise<{ titleSuggestion: string; chunks: Chunk[] }> {
-  if (!buffer || buffer.length === 0) {
-    throw new IngestValidationError("The uploaded PDF file is empty.");
-  }
-
-  // Basic PDF magic bytes check
-  const header = buffer.subarray(0, 5).toString("ascii");
-  if (!header.startsWith("%PDF-")) {
-    throw new IngestValidationError(
-      "This file does not appear to be a valid PDF document."
-    );
-  }
-
-  const parser = new PDFParse({ data: new Uint8Array(buffer) });
-  let textResult;
-  try {
-    textResult = await parser.getText();
-  } catch (err) {
-    const msg = err instanceof Error ? err.message.toLowerCase() : "";
-    if (msg.includes("password")) {
-      throw new IngestValidationError(
-        "This PDF is password-protected. Please upload an unlocked PDF or paste the text directly."
-      );
-    }
-    throw new IngestValidationError(
-      "Unable to read this PDF. The file may be corrupted or use an unsupported encoding."
-    );
-  } finally {
-    await parser.destroy().catch(() => {});
-  }
-
-  const chunks: Chunk[] = [];
-  for (const page of textResult.pages ?? []) {
-    const paragraphs = splitIntoCleanParagraphs(page.text || "");
-    paragraphs.forEach((para, idx) => {
-      chunks.push({
-        id: `C${chunks.length + 1}`,
-        location: `Page ${page.num}, ¶${idx + 1}`,
-        text: para,
-      });
-    });
-  }
-
-  const limited = enforceLimits(chunks);
-  const totalTextLen = limited.reduce((acc, c) => acc + c.text.length, 0);
-
-  if (limited.length === 0 || totalTextLen < 40) {
-    throw new IngestValidationError(
-      "No readable text was found in this PDF (it may contain only scanned images). Try uploading page photos under 'Handwritten / Scanned Image' or pasting the text."
-    );
-  }
-
-  const cleanTitle = fileName.replace(/\.pdf$/i, "").trim() || "Uploaded PDF";
-  return { titleSuggestion: cleanTitle, chunks: limited };
 }
 
 function isDisallowedHostname(hostname: string): boolean {
