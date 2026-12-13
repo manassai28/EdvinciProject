@@ -1,6 +1,6 @@
 import { GoogleGenAI, type ContentListUnion, type Schema } from "@google/genai";
 
-const MODEL_NAME = "gemini-2.5-flash";
+const MODEL_NAME = "gemini-3.5-flash-lite";
 
 export class GeminiApiError extends Error {
   status: number;
@@ -35,7 +35,11 @@ function parseJsonSafely<T>(rawText: string): T {
 
   try {
     return JSON.parse(withoutFences) as T;
-  } catch {
+  } catch (err) {
+    console.error("[GroundTutor] INVALID_AI_JSON:", {
+      error: err,
+      rawTextPreview: rawText.slice(0, 500),
+    });
     throw new GeminiApiError(
       "The AI tutor returned an unexpected response format. Please try again.",
       502,
@@ -66,6 +70,11 @@ export async function generateStructuredJson<T>(params: {
 
     const text = response.text;
     if (!text || !text.trim()) {
+      console.error("[GroundTutor] EMPTY_AI_RESPONSE:", {
+        model: MODEL_NAME,
+        candidates: response.candidates,
+        promptFeedback: response.promptFeedback,
+      });
       throw new GeminiApiError(
         "The AI tutor returned an empty response. Please try again.",
         502,
@@ -108,6 +117,7 @@ export async function generateStructuredJson<T>(params: {
       );
     }
 
+    console.error("[GroundTutor] GEMINI_REQUEST_FAILED:", error);
     throw new GeminiApiError(
       "Unable to reach the Gemini tutor service right now. Please try again shortly.",
       502,
